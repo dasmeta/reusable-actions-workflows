@@ -1,0 +1,95 @@
+name: Semantic release (DasMeta defaults)
+description: "Publish a release with semantic-release using the conventionalcommits preset, so 'type(<ticket>)!:' cuts a major version, and optionally move CHANGELOG.md Unreleased entries under the released version"
+author: Das Meta
+branding:
+  icon: globe
+  color: purple
+inputs:
+  github-token:
+    description: "Token used to create the tag and GitHub release. Defaults to using 'secrets.GITHUB_TOKEN' passed by the caller."
+    required: true
+  semantic-version:
+    description: "semantic-release version range to install. 24 is the version the conventionalcommits preset package below was verified with."
+    required: false
+    default: "24"
+  changelog:
+    description: >-
+      "auto" (default) moves '## [Unreleased]' entries in CHANGELOG.md under the
+      released version and commits CHANGELOG.md when the file exists. "false"
+      never touches CHANGELOG.md. Committing needs the token to be allowed to
+      push to the release branch; with branch protection that blocks it, cut
+      the changelog in the releasing pull request instead and set "false".
+    required: false
+    default: auto
+  dry-run:
+    description: "Run semantic-release with --dry-run (no tag, no release, no commit)."
+    required: false
+    default: "false"
+outputs:
+  new-release-published:
+    description: "Whether a new release was published"
+    value: ${{ steps.release.outputs.new_release_published }}
+  new-release-version:
+    description: "Version of the new release"
+    value: ${{ steps.release.outputs.new_release_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Use repository release config or DasMeta default
+      id: config
+      shell: bash
+      env:
+        CHANGELOG_MODE: ${{ inputs.changelog }}
+      run: |
+        has_config=false
+        for f in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs release.config.js release.config.cjs release.config.mjs; do
+          [[ -f "$f" ]] && has_config=true
+        done
+        if [[ -f package.json ]] && python3 -c 'import json,sys; sys.exit(0 if "release" in json.load(open("package.json")) else 1)'; then
+          has_config=true
+        fi
+        if [[ "$has_config" == "true" ]]; then
+          echo "Using the repository's own semantic-release config; make sure it sets preset: conventionalcommits."
+          echo "generated=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        cut=false
+        [[ "$CHANGELOG_MODE" == "auto" && -f CHANGELOG.md ]] && cut=true
+        python3 - "$cut" "$GITHUB_ACTION_PATH/cut-changelog.sh" <<'PY'
+        import json, sys
+        cut, script = sys.argv[1] == "true", sys.argv[2]
+        plugins = [
+            ["@semantic-release/commit-analyzer", {"preset": "conventionalcommits"}],
+            ["@semantic-release/release-notes-generator", {"preset": "conventionalcommits"}],
+        ]
+        if cut:
+            plugins += [
+                ["@semantic-release/exec", {"prepareCmd": "bash '" + script + "' ${nextRelease.version}"}],
+                ["@semantic-release/git", {"assets": ["CHANGELOG.md"], "message": "chore(release): ${nextRelease.version} [skip ci]"}],
+            ]
+        plugins.append("@semantic-release/github")
+        config = {"branches": ["main", "master", "next"], "tagFormat": "v${version}", "plugins": plugins}
+        json.dump(config, open(".releaserc.json", "w"), indent=2)
+        print(json.dumps(config, indent=2))
+        PY
+        echo "generated=true" >> "$GITHUB_OUTPUT"
+
+    - name: Semantic release
+      id: release
+      uses: cycjimmy/semantic-release-action@v4
+      with:
+        semantic_version: ${{ inputs.semantic-version }}
+        dry_run: ${{ inputs.dry-run }}
+        extra_plugins: |
+          conventional-changelog-conventionalcommits@8
+          @semantic-release/exec@6
+          @semantic-release/git@10
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+
+    - name: Remove generated config
+      if: always() && steps.config.outputs.generated == 'true'
+      shell: bash
+      run: rm -f .releaserc.json
