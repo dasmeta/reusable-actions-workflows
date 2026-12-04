@@ -1,0 +1,90 @@
+name: Release documentation and commit message checks
+description: "Check that a pull request is ready to release: semantic-release commit messages and title, CHANGELOG.md entry, and upgrade guide for breaking changes"
+author: Das Meta
+branding:
+  icon: globe
+  color: purple
+inputs:
+  checks:
+    description: >-
+      Which checks to run: "all", "commit-messages", or "changelog".
+      "changelog" applies to module/package repositories only; delivery and
+      configuration repositories should use "commit-messages".
+    required: false
+    default: all
+  base-ref:
+    description: >-
+      Git ref to compare against. Defaults to origin/<pull request base branch>.
+    required: false
+    default: ""
+  pr-title:
+    description: "Pull request title (a squash merge uses it as the commit subject). Defaults to the event's title."
+    required: false
+    default: ""
+  pr-body:
+    description: "Pull request description (becomes the squash commit body). Defaults to the event's body."
+    required: false
+    default: ""
+  pr-labels:
+    description: "Comma-separated pull request labels; 'no-changelog' skips the changelog-required check. Defaults to the event's labels."
+    required: false
+    default: ""
+  ticket-required:
+    description: >-
+      "auto" (default) requires a ticket in commit messages and the title for
+      the internal team (author association OWNER, MEMBER, COLLABORATOR) and
+      not for external contributors. "true" or "false" force it.
+    required: false
+    default: auto
+  release-preset:
+    description: >-
+      semantic-release preset the repository releases with: "conventionalcommits"
+      (DasMeta standard; "type(<ticket>)!:" marks a breaking change) or "angular"
+      (ignores "!"). Empty detects it from the repository's release config.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve inputs
+      id: inputs
+      shell: bash
+      env:
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_TICKET_REQUIRED: ${{ inputs.ticket-required }}
+        EVENT_BASE_REF: ${{ github.base_ref }}
+        AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+      run: |
+        base="${INPUT_BASE_REF:-}"
+        [[ -z "$base" && -n "$EVENT_BASE_REF" ]] && base="origin/$EVENT_BASE_REF"
+        echo "base-ref=$base" >> "$GITHUB_OUTPUT"
+        case "$INPUT_TICKET_REQUIRED" in
+          true) req=1 ;;
+          false) req=0 ;;
+          *) case "$AUTHOR_ASSOCIATION" in OWNER|MEMBER|COLLABORATOR) req=1 ;; *) req=0 ;; esac ;;
+        esac
+        echo "ticket-required=$req" >> "$GITHUB_OUTPUT"
+
+    - name: Check commit messages and pull request title
+      if: inputs.checks == 'all' || inputs.checks == 'commit-messages'
+      shell: bash
+      env:
+        CI: "true"
+        BASE_REF: ${{ steps.inputs.outputs.base-ref }}
+        PR_TITLE: ${{ inputs.pr-title || github.event.pull_request.title }}
+        TICKET_REQUIRED: ${{ steps.inputs.outputs.ticket-required }}
+        RELEASE_PRESET: ${{ inputs.release-preset }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/check-commit-messages.sh"
+
+    - name: Check changelog and upgrade guides
+      if: inputs.checks == 'all' || inputs.checks == 'changelog'
+      shell: bash
+      env:
+        CI: "true"
+        BASE_REF: ${{ steps.inputs.outputs.base-ref }}
+        PR_TITLE: ${{ inputs.pr-title || github.event.pull_request.title }}
+        PR_BODY: ${{ inputs.pr-body || github.event.pull_request.body }}
+        PR_LABELS: ${{ inputs.pr-labels || join(github.event.pull_request.labels.*.name, ',') }}
+        RELEASE_PRESET: ${{ inputs.release-preset }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/check-release-docs.sh"
