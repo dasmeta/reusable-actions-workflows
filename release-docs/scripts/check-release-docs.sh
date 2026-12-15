@@ -8,10 +8,12 @@
 #
 # Environment:
 #   BASE_REF        ref to compare against (default: origin/HEAD, then origin/main)
-#   PR_TITLE        pull request title; "type(...)!:" marks a breaking change with the conventionalcommits preset
+#   PR_TITLE        pull request title (squash-merge subject); "type(...)!:" marks a breaking change with the
+#                   conventionalcommits preset
+#   PR_BODY         pull request body (squash-merge body); a "BREAKING CHANGE:" footer marks a breaking change
+#                   When PR_TITLE or PR_BODY is set (CI), only this squash message decides whether the change is
+#                   breaking: a marker found only in branch commits fails, because the squash merge drops it.
 #   RELEASE_PRESET  angular | conventionalcommits (default: detected from .releaserc*/release.config.*/package.json)
-#   PR_BODY         pull request body; a "BREAKING CHANGE:" footer marks a breaking change (squash-merge body).
-#                   When set (CI), a BREAKING changelog entry also requires that footer somewhere.
 #   PR_LABELS       comma-separated pull request labels; "no-changelog" skips the changelog-required check
 #   SKIP_CHANGELOG  set to 1 to skip the changelog-required check locally
 #   CI              when "true", a missing base ref is an error instead of a skip
@@ -24,7 +26,7 @@ base_ref="${BASE_REF:-}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --base) shift; base_ref="${1:-}" ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "check-release-docs: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -115,23 +117,40 @@ if [[ -z "$release_preset" ]]; then
     done
 fi
 bang_re='^[a-zA-Z]+(\([^)]*\))?!: '
-commit_breaking=0
-if git log --format='%B' "$merge_base..HEAD" | grep -Eq '^BREAKING[ -]CHANGE:' \
-    || grep -Eq '^BREAKING[ -]CHANGE:' <<<"${PR_BODY:-}"; then
-    commit_breaking=1
-fi
+footer_re='^BREAKING[ -]CHANGE:'
+
+# Breaking markers on the branch commits.
+branch_breaking=0
+git log --format='%B' "$merge_base..HEAD" | grep -Eq "$footer_re" && branch_breaking=1
 if [[ "$release_preset" == "conventionalcommits" ]]; then
-    if git log --format='%s' "$merge_base..HEAD" | grep -Eq "$bang_re" \
-        || grep -Eq "$bang_re" <<<"${PR_TITLE:-}"; then
-        commit_breaking=1
+    git log --format='%s' "$merge_base..HEAD" | grep -Eq "$bang_re" && branch_breaking=1
+fi
+
+# Pull request mode (CI): the contract squash-merges with PR_TITLE as the subject and
+# PR_BODY as the body, so only that message reaches the default branch and decides the
+# release. Markers that exist only in branch commits are dropped by the squash.
+pr_mode=0
+[[ -n "${PR_TITLE+x}" || -n "${PR_BODY+x}" ]] && pr_mode=1
+squash_breaking=0
+if [[ "$pr_mode" == "1" ]]; then
+    grep -Eq "$footer_re" <<<"${PR_BODY:-}" && squash_breaking=1
+    if [[ "$release_preset" == "conventionalcommits" ]]; then
+        grep -Eq "$bang_re" <<<"${PR_TITLE:-}" && squash_breaking=1
     fi
+    commit_breaking="$squash_breaking"
+    if [[ "$branch_breaking" == "1" && "$squash_breaking" == "0" ]]; then
+        err "A branch commit marks a breaking change, but the squash-merge message (pull request title and description) does not, so the squash drops it and semantic-release cuts a minor or patch release. Mark the pull request itself: 'type(<ticket>)!:' in the title (conventionalcommits preset) or a 'BREAKING CHANGE:' footer in the description."
+    fi
+else
+    # Local (pre-push): no pull request yet, so the branch commits are the best signal.
+    commit_breaking="$branch_breaking"
 fi
 
 if [[ "$commit_breaking" == "1" && "$entry_breaking" == "0" ]]; then
     err "A commit or the pull request marks a breaking change ('!' or 'BREAKING CHANGE:') but no '**BREAKING:**' entry exists under '## [Unreleased]' in CHANGELOG.md."
 fi
-if [[ "$entry_breaking" == "1" && "$commit_breaking" == "0" && -n "${PR_BODY+x}" ]]; then
-    err "CHANGELOG.md has a '**BREAKING:**' entry but no commit, pull request title, or body marks a breaking change ('type(<ticket>)!:' with the conventionalcommits preset, or a 'BREAKING CHANGE:' footer), so semantic-release will not cut a major version."
+if [[ "$entry_breaking" == "1" && "$squash_breaking" == "0" && "$pr_mode" == "1" ]]; then
+    err "CHANGELOG.md has a '**BREAKING:**' entry but the squash-merge message does not mark a breaking change ('type(<ticket>)!:' in the pull request title with the conventionalcommits preset, or a 'BREAKING CHANGE:' footer in the description), so semantic-release will not cut a major version."
 fi
 if [[ "$entry_breaking" == "1" || "$commit_breaking" == "1" ]]; then
     guides="$(grep -E '^docs/upgrades/v[0-9]+-to-v[0-9]+\.md$' <<<"$changed" || true)"
