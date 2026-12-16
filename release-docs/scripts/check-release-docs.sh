@@ -59,8 +59,6 @@ fi
 merge_base="$(git merge-base "$base_ref" HEAD)"
 changed="$(git diff --name-only "$merge_base" HEAD)"
 
-changed_has() { grep -Eq -- "$1" <<<"$changed"; }
-
 allowed_categories='^### (Added|Changed|Deprecated|Removed|Fixed|Security)$'
 
 # 1. CHANGELOG.md shape.
@@ -81,6 +79,24 @@ else
     done < <(grep -E '^## ' CHANGELOG.md || true)
 fi
 
+# Entries this change adds: bullets under [Unreleased], plus bullets in version sections
+# that are new on this branch (the manual release flow runs cut-changelog.sh in the same
+# pull request, which moves the entries from [Unreleased] to the new version).
+pending_sections() { # $1 changelog text; $2 version headings that already existed on the base
+    SKIP="$2" awk 'BEGIN { n = split(ENVIRON["SKIP"], a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 }
+        /^## / { f = ($0 ~ /^## \[Unreleased\]/) || !($0 in s); next } f' <<<"$1"
+}
+entry_lines() { grep -E '^[[:space:]]*[-*] +[^[:space:]]' <<<"$1" || true; }
+head_changelog=""
+[[ -f CHANGELOG.md ]] && head_changelog="$(cat CHANGELOG.md)"
+base_changelog="$(git show "$merge_base:CHANGELOG.md" 2>/dev/null || true)"
+base_versions="$(grep -E '^## \[' <<<"$base_changelog" | grep -v '^## \[Unreleased\]' || true)"
+base_entries="$(entry_lines "$(pending_sections "$base_changelog" "$base_versions")")"
+new_entries="$(entry_lines "$(pending_sections "$head_changelog" "$base_versions")")"
+if [[ -n "$base_entries" && -n "$new_entries" ]]; then
+    new_entries="$(grep -vxF -f <(printf '%s\n' "$base_entries") <<<"$new_entries" || true)"
+fi
+
 # 2. Module-impacting changes need a changelog entry.
 module_impacting="$(grep -E '(^|/)[^/]+\.tf$|^modules/' <<<"$changed" \
     | grep -Ev '(^|/)(examples|tests)/' || true)"
@@ -88,21 +104,17 @@ skip_changelog=0
 [[ "${SKIP_CHANGELOG:-0}" == "1" ]] && skip_changelog=1
 [[ ",${PR_LABELS:-}," == *",no-changelog,"* ]] && skip_changelog=1
 
-if [[ -n "$module_impacting" ]] && ! changed_has '^CHANGELOG\.md$'; then
+if [[ -n "$module_impacting" && -z "$new_entries" ]]; then
     if [[ "$skip_changelog" == "1" ]]; then
         echo "check-release-docs: changelog check skipped by no-changelog opt-out."
     else
-        err "Module files changed but CHANGELOG.md did not. Add an entry under '## [Unreleased]', or apply the 'no-changelog' label when there is no consumer-visible change. Changed: $(tr '\n' ' ' <<<"$module_impacting")"
+        err "Module files changed but CHANGELOG.md has no new entry. Add a '- ...' entry under '## [Unreleased]', or apply the 'no-changelog' label when there is no consumer-visible change. Changed: $(tr '\n' ' ' <<<"$module_impacting")"
     fi
 fi
 
 # 3. Breaking changes need an upgrade guide.
-unreleased=""
-if [[ -f CHANGELOG.md ]]; then
-    unreleased="$(awk '/^## \[Unreleased\]/{f=1; next} /^## /{f=0} f' CHANGELOG.md)"
-fi
 entry_breaking=0
-grep -q '\*\*BREAKING' <<<"$unreleased" && entry_breaking=1
+grep -q '\*\*BREAKING' <<<"$new_entries" && entry_breaking=1
 # semantic-release cuts a major version from a "BREAKING CHANGE:" footer (any preset; with
 # squash merges the pull request body becomes the commit body) or, with the
 # conventionalcommits preset, from a "type(...)!:" header in a commit or the PR title.
@@ -120,10 +132,14 @@ bang_re='^[a-zA-Z]+(\([^)]*\))?!: '
 footer_re='^BREAKING[ -]CHANGE:'
 
 # Breaking markers on the branch commits.
+# Read the whole log first: piping git log into "grep -q" lets grep exit early, git log
+# then dies of SIGPIPE, and with pipefail the match is lost on large branches.
 branch_breaking=0
-git log --format='%B' "$merge_base..HEAD" | grep -Eq "$footer_re" && branch_breaking=1
+branch_bodies="$(git log --format='%B' "$merge_base..HEAD")"
+grep -Eq "$footer_re" <<<"$branch_bodies" && branch_breaking=1
 if [[ "$release_preset" == "conventionalcommits" ]]; then
-    git log --format='%s' "$merge_base..HEAD" | grep -Eq "$bang_re" && branch_breaking=1
+    branch_subjects="$(git log --format='%s' "$merge_base..HEAD")"
+    grep -Eq "$bang_re" <<<"$branch_subjects" && branch_breaking=1
 fi
 
 # Pull request mode (CI): the contract squash-merges with PR_TITLE as the subject and
@@ -147,7 +163,7 @@ else
 fi
 
 if [[ "$commit_breaking" == "1" && "$entry_breaking" == "0" ]]; then
-    err "A commit or the pull request marks a breaking change ('!' or 'BREAKING CHANGE:') but no '**BREAKING:**' entry exists under '## [Unreleased]' in CHANGELOG.md."
+    err "A commit or the pull request marks a breaking change ('!' or 'BREAKING CHANGE:') but this change adds no '**BREAKING:**' entry to CHANGELOG.md (under '## [Unreleased]', or the version section it cuts)."
 fi
 if [[ "$entry_breaking" == "1" && "$squash_breaking" == "0" && "$pr_mode" == "1" ]]; then
     err "CHANGELOG.md has a '**BREAKING:**' entry but the squash-merge message does not mark a breaking change ('type(<ticket>)!:' in the pull request title with the conventionalcommits preset, or a 'BREAKING CHANGE:' footer in the description), so semantic-release will not cut a major version."
