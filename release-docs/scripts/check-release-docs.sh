@@ -13,7 +13,10 @@
 #   PR_BODY         pull request body (squash-merge body); a "BREAKING CHANGE:" footer marks a breaking change
 #                   When PR_TITLE or PR_BODY is set (CI), only this squash message decides whether the change is
 #                   breaking: a marker found only in branch commits fails, because the squash merge drops it.
-#   RELEASE_PRESET  angular | conventionalcommits (default: detected from .releaserc*/release.config.*/package.json)
+#   RELEASE_PRESET  angular | conventionalcommits (default: detected from the semantic-release config)
+#   DEFAULT_RELEASE_PRESET  preset when the repository has no semantic-release config (default: angular)
+#   CHANGELOG_PATHS extended regex of extra consumer-facing paths that need a changelog entry
+#                   (default set: Terraform, Helm chart files, GitHub action metadata)
 #   PR_LABELS       comma-separated pull request labels; "no-changelog" skips the changelog-required check
 #   SKIP_CHANGELOG  set to 1 to skip the changelog-required check locally
 #   CI              when "true", a missing base ref is an error instead of a skip
@@ -26,7 +29,7 @@ base_ref="${BASE_REF:-}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --base) shift; base_ref="${1:-}" ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         *) echo "check-release-docs: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -82,24 +85,30 @@ fi
 # Entries this change adds: bullets under [Unreleased], plus bullets in version sections
 # that are new on this branch (the manual release flow runs cut-changelog.sh in the same
 # pull request, which moves the entries from [Unreleased] to the new version).
-pending_sections() { # $1 changelog text; $2 version headings that already existed on the base
+# Sections are matched by their "[X.Y.Z]" token, so editing a released heading (its date)
+# does not turn its old entries into new ones.
+pending_sections() { # $1 changelog text; $2 version tokens ("[X.Y.Z]") that already existed on the base
     SKIP="$2" awk 'BEGIN { n = split(ENVIRON["SKIP"], a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 }
-        /^## / { f = ($0 ~ /^## \[Unreleased\]/) || !($0 in s); next } f' <<<"$1"
+        /^## / { v = $2; f = (v == "[Unreleased]") || !(v in s); next } f' <<<"$1"
 }
 entry_lines() { grep -E '^[[:space:]]*[-*] +[^[:space:]]' <<<"$1" || true; }
 head_changelog=""
 [[ -f CHANGELOG.md ]] && head_changelog="$(cat CHANGELOG.md)"
 base_changelog="$(git show "$merge_base:CHANGELOG.md" 2>/dev/null || true)"
-base_versions="$(grep -E '^## \[' <<<"$base_changelog" | grep -v '^## \[Unreleased\]' || true)"
+base_versions="$(awk '/^## \[/ && $2 != "[Unreleased]" { print $2 }' <<<"$base_changelog")"
 base_entries="$(entry_lines "$(pending_sections "$base_changelog" "$base_versions")")"
 new_entries="$(entry_lines "$(pending_sections "$head_changelog" "$base_versions")")"
 if [[ -n "$base_entries" && -n "$new_entries" ]]; then
     new_entries="$(grep -vxF -f <(printf '%s\n' "$base_entries") <<<"$new_entries" || true)"
 fi
 
-# 2. Module-impacting changes need a changelog entry.
-module_impacting="$(grep -E '(^|/)[^/]+\.tf$|^modules/' <<<"$changed" \
-    | grep -Ev '(^|/)(examples|tests)/' || true)"
+# 2. Consumer-facing package changes need a changelog entry: Terraform (*.tf, modules/), Helm
+# charts (Chart.yaml, values*.yaml, values.schema.json, templates/, crds/), GitHub action
+# metadata (action.yml), plus CHANGELOG_PATHS. Examples, tests and chart CI values are exempt.
+package_re='(^|/)[^/]+\.tf$|^modules/|(^|/)Chart\.(yaml|lock)$|(^|/)values[^/]*\.ya?ml$|(^|/)values\.schema\.json$|(^|/)(templates|crds)/|(^|/)action\.ya?ml$'
+[[ -n "${CHANGELOG_PATHS:-}" ]] && package_re="$package_re|$CHANGELOG_PATHS"
+module_impacting="$(grep -E "$package_re" <<<"$changed" \
+    | grep -Ev '(^|/)(examples|tests?|ci)/' || true)"
 skip_changelog=0
 [[ "${SKIP_CHANGELOG:-0}" == "1" ]] && skip_changelog=1
 [[ ",${PR_LABELS:-}," == *",no-changelog,"* ]] && skip_changelog=1
@@ -108,7 +117,7 @@ if [[ -n "$module_impacting" && -z "$new_entries" ]]; then
     if [[ "$skip_changelog" == "1" ]]; then
         echo "check-release-docs: changelog check skipped by no-changelog opt-out."
     else
-        err "Module files changed but CHANGELOG.md has no new entry. Add a '- ...' entry under '## [Unreleased]', or apply the 'no-changelog' label when there is no consumer-visible change. Changed: $(tr '\n' ' ' <<<"$module_impacting")"
+        err "Package files changed but CHANGELOG.md has no new entry. Add a '- ...' entry under '## [Unreleased]', or apply the 'no-changelog' label when there is no consumer-visible change. Changed: $(tr '\n' ' ' <<<"$module_impacting")"
     fi
 fi
 
@@ -118,15 +127,28 @@ grep -q '\*\*BREAKING' <<<"$new_entries" && entry_breaking=1
 # semantic-release cuts a major version from a "BREAKING CHANGE:" footer (any preset; with
 # squash merges the pull request body becomes the commit body) or, with the
 # conventionalcommits preset, from a "type(...)!:" header in a commit or the PR title.
+# Detect the preset from the same config files semantic-release loads (package.json "release"
+# key, .releaserc[.json|.yaml|.yml|.js|.cjs|.mjs|.ts], release.config.[js|cjs|mjs|ts]). With no
+# config at all, semantic-release uses DEFAULT_RELEASE_PRESET: "angular" for plain
+# semantic-release; the shared DasMeta semantic-release action generates a conventionalcommits
+# config, so its release-docs action sets DEFAULT_RELEASE_PRESET=conventionalcommits.
 release_preset="${RELEASE_PRESET:-}"
 if [[ -z "$release_preset" ]]; then
-    release_preset="angular"
-    for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml release.config.js release.config.cjs release.config.mjs package.json; do
-        if [[ -f "$cfg" ]] && grep -q 'conventionalcommits' "$cfg"; then
-            release_preset="conventionalcommits"
-            break
-        fi
+    release_config=""
+    if [[ -f "./package.json" ]] && grep -Eq '"release"[[:space:]]*:' "./package.json"; then
+        release_config="./package.json"
+    fi
+    for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs .releaserc.mjs .releaserc.ts \
+        release.config.js release.config.cjs release.config.mjs release.config.ts; do
+        [[ -z "$release_config" && -f "./$cfg" ]] && release_config="./$cfg"
     done
+    if [[ -z "$release_config" ]]; then
+        release_preset="${DEFAULT_RELEASE_PRESET:-angular}"
+    elif grep -q 'conventionalcommits' "$release_config"; then
+        release_preset="conventionalcommits"
+    else
+        release_preset="angular"
+    fi
 fi
 bang_re='^[a-zA-Z]+(\([^)]*\))?!: '
 footer_re='^BREAKING[ -]CHANGE:'
@@ -169,7 +191,12 @@ if [[ "$entry_breaking" == "1" && "$squash_breaking" == "0" && "$pr_mode" == "1"
     err "CHANGELOG.md has a '**BREAKING:**' entry but the squash-merge message does not mark a breaking change ('type(<ticket>)!:' in the pull request title with the conventionalcommits preset, or a 'BREAKING CHANGE:' footer in the description), so semantic-release will not cut a major version."
 fi
 if [[ "$entry_breaking" == "1" || "$commit_breaking" == "1" ]]; then
-    guides="$(grep -E '^docs/upgrades/v[0-9]+-to-v[0-9]+\.md$' <<<"$changed" || true)"
+    # Only guides that exist after the change count; deleting the guide is not updating it.
+    guides=""
+    while IFS= read -r guide; do
+        [[ -n "$guide" && -f "$guide" ]] && guides+="$guide"$'\n'
+    done < <(grep -E '^docs/upgrades/v[0-9]+-to-v[0-9]+\.md$' <<<"$changed" || true)
+    guides="${guides%$'\n'}"
     if [[ -z "$guides" ]]; then
         err "Breaking change without an upgrade guide. Add or update docs/upgrades/v<FROM>-to-v<TO>.md (templates/upgrade-guide.template.md)."
     else

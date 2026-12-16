@@ -43,7 +43,7 @@ runs:
         CHANGELOG_MODE: ${{ inputs.changelog }}
       run: |
         has_config=false
-        for f in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs release.config.js release.config.cjs release.config.mjs; do
+        for f in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs .releaserc.mjs .releaserc.ts release.config.js release.config.cjs release.config.mjs release.config.ts; do
           [[ -f "$f" ]] && has_config=true
         done
         if [[ -f package.json ]] && python3 -c 'import json,sys; sys.exit(0 if "release" in json.load(open("package.json")) else 1)'; then

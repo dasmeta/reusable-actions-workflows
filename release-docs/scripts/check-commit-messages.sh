@@ -21,7 +21,8 @@
 #   BASE_REF  ref to compare against (default: origin/HEAD, then origin/main)
 #   PR_TITLE  pull request title; checked too, since a squash merge uses it as the commit subject
 #   CI        when "true", a missing base ref is an error instead of a skip
-#   RELEASE_PRESET   angular | conventionalcommits (default: detected from .releaserc*/release.config.*/package.json)
+#   RELEASE_PRESET   angular | conventionalcommits (default: detected from the semantic-release config)
+#   DEFAULT_RELEASE_PRESET  preset when the repository has no semantic-release config (default: angular)
 #   TICKET_REQUIRED  1 (default, internal team) requires the ticket; 0 (external contributors)
 #                    accepts an optional scope instead. CI sets it from the PR author association.
 #
@@ -33,15 +34,29 @@ types='fix|feat|chore|docs|refactor|test'
 
 # Release preset: "conventionalcommits" (DasMeta standard) parses "type(...)!:" as breaking;
 # the semantic-release default "angular" does not, and cuts no release for such a header.
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+# Detect the preset from the same config files semantic-release loads (package.json "release"
+# key, .releaserc[.json|.yaml|.yml|.js|.cjs|.mjs|.ts], release.config.[js|cjs|mjs|ts]). With no
+# config at all, semantic-release uses DEFAULT_RELEASE_PRESET: "angular" for plain
+# semantic-release; the shared DasMeta semantic-release action generates a conventionalcommits
+# config, so its release-docs action sets DEFAULT_RELEASE_PRESET=conventionalcommits.
 release_preset="${RELEASE_PRESET:-}"
 if [[ -z "$release_preset" ]]; then
-    release_preset="angular"
-    for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml release.config.js release.config.cjs release.config.mjs package.json; do
-        if [[ -f "$cfg" ]] && grep -q 'conventionalcommits' "$cfg"; then
-            release_preset="conventionalcommits"
-            break
-        fi
+    release_config=""
+    if [[ -f "$repo_root/package.json" ]] && grep -Eq '"release"[[:space:]]*:' "$repo_root/package.json"; then
+        release_config="$repo_root/package.json"
+    fi
+    for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs .releaserc.mjs .releaserc.ts \
+        release.config.js release.config.cjs release.config.mjs release.config.ts; do
+        [[ -z "$release_config" && -f "$repo_root/$cfg" ]] && release_config="$repo_root/$cfg"
     done
+    if [[ -z "$release_config" ]]; then
+        release_preset="${DEFAULT_RELEASE_PRESET:-angular}"
+    elif grep -q 'conventionalcommits' "$release_config"; then
+        release_preset="conventionalcommits"
+    else
+        release_preset="angular"
+    fi
 fi
 bang='!?'
 [[ "$release_preset" == "conventionalcommits" ]] || bang=''
