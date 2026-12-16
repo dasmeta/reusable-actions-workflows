@@ -104,11 +104,33 @@ fi
 
 # 2. Consumer-facing package changes need a changelog entry: Terraform (*.tf, modules/), Helm
 # charts (Chart.yaml, values*.yaml, values.schema.json, templates/, crds/), GitHub action
-# metadata (action.yml), plus CHANGELOG_PATHS. Examples, tests and chart CI values are exempt.
+# metadata (action.yml), plus CHANGELOG_PATHS. examples/ and tests/ are exempt, and so are the
+# files directly in a Helm chart's ci/ folder (the folder next to a Chart.yaml); other ci/
+# folders, such as modules/ci/, are not.
 package_re='(^|/)[^/]+\.tf$|^modules/|(^|/)Chart\.(yaml|lock)$|(^|/)values[^/]*\.ya?ml$|(^|/)values\.schema\.json$|(^|/)(templates|crds)/|(^|/)action\.ya?ml$'
-[[ -n "${CHANGELOG_PATHS:-}" ]] && package_re="$package_re|$CHANGELOG_PATHS"
-module_impacting="$(grep -E "$package_re" <<<"$changed" \
-    | grep -Ev '(^|/)(examples|tests?|ci)/' || true)"
+if [[ -n "${CHANGELOG_PATHS:-}" ]]; then
+    # grep exits 2 on an invalid pattern; never let a typo silently match nothing.
+    rc=0; grep -Eq -- "$CHANGELOG_PATHS" <<<"" || rc=$?
+    if [[ "$rc" -gt 1 ]]; then
+        echo "check-release-docs: CHANGELOG_PATHS is not a valid extended regex: $CHANGELOG_PATHS" >&2
+        exit 2
+    fi
+    package_re="$package_re|$CHANGELOG_PATHS"
+fi
+is_chart_ci_file() { # <dir>/ci/<file> where <dir>/Chart.yaml exists before or after the change
+    [[ "$1" =~ ^(.*/)?ci/[^/]+$ ]] || return 1
+    local chart="${BASH_REMATCH[1]}Chart.yaml"
+    [[ -f "$chart" ]] || git cat-file -e "$merge_base:$chart" 2>/dev/null
+}
+module_impacting=""
+while IFS= read -r path; do
+    [[ -z "$path" ]] && continue
+    grep -Eq -- "$package_re" <<<"$path" || continue
+    grep -Eq '(^|/)(examples|tests?)/' <<<"$path" && continue
+    is_chart_ci_file "$path" && continue
+    module_impacting+="$path"$'\n'
+done <<<"$changed"
+module_impacting="${module_impacting%$'\n'}"
 skip_changelog=0
 [[ "${SKIP_CHANGELOG:-0}" == "1" ]] && skip_changelog=1
 [[ ",${PR_LABELS:-}," == *",no-changelog,"* ]] && skip_changelog=1
@@ -135,8 +157,16 @@ grep -q '\*\*BREAKING' <<<"$new_entries" && entry_breaking=1
 release_preset="${RELEASE_PRESET:-}"
 if [[ -z "$release_preset" ]]; then
     release_config=""
-    if [[ -f "./package.json" ]] && grep -Eq '"release"[[:space:]]*:' "./package.json"; then
-        release_config="./package.json"
+    release_text=""
+    # package.json counts only through its top-level "release" object, and only that object
+    # is searched: a conventionalcommits devDependency does not configure the publisher.
+    if [[ -f "./package.json" ]]; then
+        release_text="$(python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("release") if isinstance(d, dict) else None
+print("" if r is None else json.dumps(r))' "./package.json")" \
+            || { echo "release preset: cannot read the release key of ./package.json (python3 and valid JSON required); set RELEASE_PRESET." >&2; exit 2; }
+        [[ -n "$release_text" ]] && release_config="./package.json"
     fi
     for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs .releaserc.mjs .releaserc.ts \
         release.config.js release.config.cjs release.config.mjs release.config.ts; do
@@ -144,6 +174,8 @@ if [[ -z "$release_preset" ]]; then
     done
     if [[ -z "$release_config" ]]; then
         release_preset="${DEFAULT_RELEASE_PRESET:-angular}"
+    elif [[ -n "$release_text" ]]; then
+        grep -q 'conventionalcommits' <<<"$release_text" && release_preset="conventionalcommits" || release_preset="angular"
     elif grep -q 'conventionalcommits' "$release_config"; then
         release_preset="conventionalcommits"
     else

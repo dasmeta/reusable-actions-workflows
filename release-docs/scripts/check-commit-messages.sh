@@ -43,8 +43,16 @@ repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 release_preset="${RELEASE_PRESET:-}"
 if [[ -z "$release_preset" ]]; then
     release_config=""
-    if [[ -f "$repo_root/package.json" ]] && grep -Eq '"release"[[:space:]]*:' "$repo_root/package.json"; then
-        release_config="$repo_root/package.json"
+    release_text=""
+    # package.json counts only through its top-level "release" object, and only that object
+    # is searched: a conventionalcommits devDependency does not configure the publisher.
+    if [[ -f "$repo_root/package.json" ]]; then
+        release_text="$(python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("release") if isinstance(d, dict) else None
+print("" if r is None else json.dumps(r))' "$repo_root/package.json")" \
+            || { echo "release preset: cannot read the release key of $repo_root/package.json (python3 and valid JSON required); set RELEASE_PRESET." >&2; exit 2; }
+        [[ -n "$release_text" ]] && release_config="$repo_root/package.json"
     fi
     for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs .releaserc.mjs .releaserc.ts \
         release.config.js release.config.cjs release.config.mjs release.config.ts; do
@@ -52,6 +60,8 @@ if [[ -z "$release_preset" ]]; then
     done
     if [[ -z "$release_config" ]]; then
         release_preset="${DEFAULT_RELEASE_PRESET:-angular}"
+    elif [[ -n "$release_text" ]]; then
+        grep -q 'conventionalcommits' <<<"$release_text" && release_preset="conventionalcommits" || release_preset="angular"
     elif grep -q 'conventionalcommits' "$release_config"; then
         release_preset="conventionalcommits"
     else
