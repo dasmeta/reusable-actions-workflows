@@ -149,38 +149,88 @@ grep -q '\*\*BREAKING' <<<"$new_entries" && entry_breaking=1
 # semantic-release cuts a major version from a "BREAKING CHANGE:" footer (any preset; with
 # squash merges the pull request body becomes the commit body) or, with the
 # conventionalcommits preset, from a "type(...)!:" header in a commit or the PR title.
-# Detect the preset from the same config files semantic-release loads (package.json "release"
-# key, .releaserc[.json|.yaml|.yml|.js|.cjs|.mjs|.ts], release.config.[js|cjs|mjs|ts]). With no
-# config at all, semantic-release uses DEFAULT_RELEASE_PRESET: "angular" for plain
+# Resolve the preset the way semantic-release does: load the config from the places it searches
+# (package.json "release" key, .releaserc[.json|.yaml|.yml|.js|.cjs|.mjs|.ts],
+# release.config.[js|cjs|mjs|ts]) and take the "preset" of the @semantic-release/commit-analyzer
+# plugin, then the top-level "preset", then "angular". Only the commit analyzer decides the
+# version: a conventionalcommits preset on the release-notes generator or in devDependencies
+# does not count. JavaScript configs are loaded with node, YAML with PyYAML. When the config
+# cannot be read (or extends a shareable config) the check stops and asks for RELEASE_PRESET.
+# With no config at all, semantic-release uses DEFAULT_RELEASE_PRESET: "angular" for plain
 # semantic-release; the shared DasMeta semantic-release action generates a conventionalcommits
 # config, so its release-docs action sets DEFAULT_RELEASE_PRESET=conventionalcommits.
 release_preset="${RELEASE_PRESET:-}"
 if [[ -z "$release_preset" ]]; then
-    release_config=""
-    release_text=""
-    # package.json counts only through its top-level "release" object, and only that object
-    # is searched: a conventionalcommits devDependency does not configure the publisher.
-    if [[ -f "./package.json" ]]; then
-        release_text="$(python3 -I -c 'import json, sys
-d = json.load(open(sys.argv[1]))
-r = d.get("release") if isinstance(d, dict) else None
-print("" if r is None else json.dumps(r))' "./package.json")" \
-            || { echo "release preset: cannot read the release key of ./package.json (python3 and valid JSON required); set RELEASE_PRESET." >&2; exit 2; }
-        [[ -n "$release_text" ]] && release_config="./package.json"
-    fi
-    for cfg in .releaserc .releaserc.json .releaserc.yaml .releaserc.yml .releaserc.js .releaserc.cjs .releaserc.mjs .releaserc.ts \
-        release.config.js release.config.cjs release.config.mjs release.config.ts; do
-        [[ -z "$release_config" && -f "./$cfg" ]] && release_config="./$cfg"
-    done
-    if [[ -z "$release_config" ]]; then
-        release_preset="${DEFAULT_RELEASE_PRESET:-angular}"
-    elif [[ -n "$release_text" ]]; then
-        grep -q 'conventionalcommits' <<<"$release_text" && release_preset="conventionalcommits" || release_preset="angular"
-    elif grep -q 'conventionalcommits' "$release_config"; then
-        release_preset="conventionalcommits"
-    else
-        release_preset="angular"
-    fi
+    preset_resolver='import json, os, subprocess, sys
+root, default = sys.argv[1], sys.argv[2]
+ANALYZER = "@semantic-release/commit-analyzer"
+PLACES = [".releaserc", ".releaserc.json", ".releaserc.yaml", ".releaserc.yml", ".releaserc.js",
+          ".releaserc.cjs", ".releaserc.mjs", ".releaserc.ts", "release.config.js", "release.config.cjs",
+          "release.config.mjs", "release.config.ts"]
+def fail(msg):
+    sys.stderr.write("release preset: " + msg + "; set RELEASE_PRESET explicitly.\n")
+    sys.exit(3)
+def load(path):
+    name = os.path.basename(path)
+    if name.endswith((".js", ".cjs", ".mjs", ".ts")):
+        js = ("import(require(\"url\").pathToFileURL(process.argv[1]).href)"
+              ".then(m => process.stdout.write(JSON.stringify(m.default ?? m)))"
+              ".catch(e => { console.error(e.message); process.exit(1); })")
+        try:
+            out = subprocess.run(["node", "-e", js, path], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            fail("node is needed to read " + name)
+        if out.returncode != 0:
+            fail("cannot load " + name + ": " + out.stderr.strip()[:300])
+        return json.loads(out.stdout)
+    with open(path) as f:
+        text = f.read()
+    try:
+        return json.loads(text)
+    except ValueError:
+        if name.endswith(".json"):
+            fail(name + " is not valid JSON")
+    try:
+        import yaml
+    except ImportError:
+        fail("PyYAML is needed to read " + name)
+    return yaml.safe_load(text)
+cfg = None
+package_json = os.path.join(root, "package.json")
+if os.path.isfile(package_json):
+    data = load(package_json)
+    cfg = data.get("release") if isinstance(data, dict) else None
+if cfg is None:
+    for place in PLACES:
+        path = os.path.join(root, place)
+        if os.path.isfile(path):
+            cfg = load(path)
+            break
+    else:
+        print(default)
+        sys.exit(0)
+if not isinstance(cfg, dict):
+    fail("the release config is not an object")
+top = cfg.get("preset")
+plugins = cfg.get("plugins")
+if plugins is None and cfg.get("extends") and not top:
+    fail("the release config extends a shareable config, which this check cannot read")
+preset = top
+if plugins is not None:
+    preset = None
+    for plugin in plugins:
+        if isinstance(plugin, str):
+            name, opts = plugin, {}
+        elif isinstance(plugin, list) and plugin:
+            name = plugin[0]
+            opts = plugin[1] if len(plugin) > 1 and isinstance(plugin[1], dict) else {}
+        else:
+            continue
+        if name == ANALYZER:
+            preset = opts.get("preset") or top
+            break
+print("conventionalcommits" if "conventionalcommits" in str(preset or "angular") else "angular")'
+    release_preset="$(python3 -I -c "$preset_resolver" "." "${DEFAULT_RELEASE_PRESET:-angular}")" || exit 2
 fi
 bang_re='^[a-zA-Z]+(\([^)]*\))?!: '
 footer_re='^BREAKING[ -]CHANGE:'
